@@ -306,6 +306,9 @@ func call(ctx context.Context, conn *jsonrpc2.Connection, method string, params 
 	// The "%w"s in this function expose jsonrpc.Error as part of the API.
 	call := conn.Call(ctx, method, params)
 	err := call.Await(ctx, result)
+	// Classify delivery from the original Await error before any wrapping
+	// strips internal sentinels (notably jsonrpc2.ErrConnClosing).
+	delivered := classifyCallDelivery(call, err)
 	switch {
 	case err == nil:
 		// The response arrived and decoded. It is returned even if ctx has
@@ -315,9 +318,19 @@ func call(ctx context.Context, conn *jsonrpc2.Connection, method string, params 
 		return nil
 	case errors.Is(err, jsonrpc2.ErrConnClosing):
 		if cause := withoutClosingErrors(err); cause != nil {
-			return fmt.Errorf("%w: calling %q: %w", ErrConnectionClosed, method, cause)
+			return &CallError{
+				RequestID: call.ID(),
+				Method:    method,
+				Delivered: delivered,
+				Err:       fmt.Errorf("%w: calling %q: %w", ErrConnectionClosed, method, cause),
+			}
 		}
-		return fmt.Errorf("%w: calling %q", ErrConnectionClosed, method)
+		return &CallError{
+			RequestID: call.ID(),
+			Method:    method,
+			Delivered: delivered,
+			Err:       fmt.Errorf("%w: calling %q", ErrConnectionClosed, method),
+		}
 	case ctx.Err() != nil:
 		// The notifications/cancelled message is best-effort. Retire the call
 		// immediately (so an unresponsive peer cannot delay the eager
@@ -329,7 +342,12 @@ func call(ctx context.Context, conn *jsonrpc2.Connection, method string, params 
 		// behavior of waiting synchronously for delivery inside cancelCall.
 		if blockingcancelnotify == "1" {
 			err := cancelCall(ctx, conn, call)
-			return errors.Join(ctx.Err(), err)
+			return &CallError{
+				RequestID: call.ID(),
+				Method:    method,
+				Delivered: delivered,
+				Err:       errors.Join(ctx.Err(), err),
+			}
 		}
 		conn.Retire(call, ctx.Err())
 		go func() {
@@ -340,9 +358,19 @@ func call(ctx context.Context, conn *jsonrpc2.Connection, method string, params 
 				RequestID: call.ID().Raw(),
 			})
 		}()
-		return ctx.Err()
+		return &CallError{
+			RequestID: call.ID(),
+			Method:    method,
+			Delivered: delivered,
+			Err:       ctx.Err(),
+		}
 	case err != nil:
-		return fmt.Errorf("calling %q: %w", method, err)
+		return &CallError{
+			RequestID: call.ID(),
+			Method:    method,
+			Delivered: delivered,
+			Err:       fmt.Errorf("calling %q: %w", method, err),
+		}
 	}
 	return nil
 }

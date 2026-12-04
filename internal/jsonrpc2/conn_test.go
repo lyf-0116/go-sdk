@@ -451,3 +451,78 @@ func TestReadErrorCancelsNotification(t *testing.T) {
 		t.Error("notification read before the reader stopped was not delivered")
 	}
 }
+
+// TestCloseDeliversInFlightResponses verifies that Close's drain settles
+// already-accepted calls: a handler that completes while Close is waiting must
+// still have its Response written to the Writer, even though the connection is
+// in the closing state. Gating response writes behind the closing check would
+// drop exactly the results the drain is meant to deliver (the MCP layer
+// observes a stream ending without a response after a session DELETE).
+func TestCloseDeliversInFlightResponses(t *testing.T) {
+	in := &chanReader{msgs: make(chan Message, 1)}
+	w := fakeWriter{out: make(chan Message, 4)}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	conn := NewConnection(context.Background(), ConnectionConfig{
+		Reader: in,
+		Writer: w,
+		Closer: in,
+		Bind: func(*Connection) Handler {
+			return HandlerFunc(func(ctx context.Context, _ *Request) (any, error) {
+				close(started)
+				select {
+				case <-release:
+					return map[string]bool{"ok": true}, nil
+				case <-ctx.Done():
+					return nil, context.Cause(ctx)
+				}
+			})
+		},
+	})
+
+	call, err := NewCall(Int64ID(1), "slow", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in.msgs <- call
+	<-started
+
+	closeErr := make(chan error, 1)
+	go func() { closeErr <- conn.Close() }()
+
+	select {
+	case err := <-closeErr:
+		t.Fatalf("Close returned before the in-flight handler settled: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(release)
+
+	select {
+	case err := <-closeErr:
+		if err != nil {
+			t.Fatalf("Close() = %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close did not return after the handler completed")
+	}
+
+	select {
+	case msg := <-w.out:
+		resp, ok := msg.(*Response)
+		if !ok {
+			t.Fatalf("writer got %T, want *Response", msg)
+		}
+		if resp.ID != Int64ID(1) {
+			t.Errorf("response ID = %v, want %v", resp.ID, Int64ID(1))
+		}
+		if resp.Error != nil {
+			t.Errorf("response error = %v, want nil", resp.Error)
+		}
+		if len(resp.Result) == 0 {
+			t.Error("response result is empty")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the in-flight response was not written during Close drain")
+	}
+}

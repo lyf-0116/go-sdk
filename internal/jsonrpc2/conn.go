@@ -342,6 +342,8 @@ func (c *Connection) Call(ctx context.Context, method string, params any) *Async
 		// Sending failed. We will never get a response, so deliver a fake one if it
 		// wasn't already retired by the connection breaking.
 		c.Retire(ac, err)
+	} else {
+		ac.delivered = true
 	}
 	return ac
 }
@@ -405,11 +407,21 @@ type AsyncCall struct {
 	id       ID
 	ready    chan struct{} // closed after response has been set
 	response *Response
+	// delivered is true once the request message was handed to the Writer
+	// without error. It is set before the AsyncCall escapes Call and is only
+	// read afterwards, so it needs no synchronization.
+	delivered bool
 }
 
 // ID used for this call.
 // This can be used to cancel the call if needed.
 func (ac *AsyncCall) ID() ID { return ac.id }
+
+// Delivered reports whether the request was successfully written to the
+// connection's Writer. A true result means the request left the jsonrpc2
+// layer; it does not guarantee that the peer received or processed it, since
+// the transport may fail afterwards (for example while reading the response).
+func (ac *AsyncCall) Delivered() bool { return ac.delivered }
 
 // retire processes the response to the call.
 //
@@ -803,6 +815,15 @@ func (c *Connection) write(ctx context.Context, msg Message) error {
 	// Allow outgoing "notifications" forwarded by the Notify method.
 	// This will allow to send the cancelled notification when the client is shutting down.
 	c.updateInFlight(func(s *inFlightState) {
+		// Responses settle calls that were accepted before shutdown began.
+		// Close's drain waits for those handlers to finish, and their results
+		// must still be deliverable: gating response writes here would drop
+		// exactly the results the drain is meant to settle (the caller sees a
+		// stream end / terminated-without-response despite the call having
+		// run). New outgoing requests and notifications remain gated.
+		if _, isResponse := msg.(*Response); isResponse {
+			return
+		}
 		if req, ok := msg.(*Request); ok && !req.IsCall() && s.outgoingNotifications > 0 {
 			return
 		}

@@ -67,6 +67,60 @@ type sessionInfo struct {
 	timerMu sync.Mutex
 	refs    int // reference count
 	timer   *time.Timer
+
+	// closeMu guards closing and requestWG accounting.
+	closeMu sync.Mutex
+	// closing is set by the DELETE handler (or any explicit session close
+	// through the handler) before the session is torn down. New POST carriers
+	// are rejected while it is true; carriers already counted by requestWG
+	// are allowed to run and are settled before DELETE answers.
+	closing bool
+	// requestWG counts HTTP POST carriers currently being served for this
+	// session (including the POST that created it). It is used to order the
+	// DELETE response after those carriers have unwound.
+	requestWG sync.WaitGroup
+}
+
+// beginRequest accounts for an HTTP POST carrier that carries client->server
+// messages. It returns false if the session is already in its closing state;
+// the caller must reject the new request without dispatching it.
+func (i *sessionInfo) beginRequest() bool {
+	i.closeMu.Lock()
+	defer i.closeMu.Unlock()
+	if i.closing {
+		return false
+	}
+	i.requestWG.Add(1)
+	return true
+}
+
+// endRequest marks a POST carrier as finished.
+func (i *sessionInfo) endRequest() {
+	i.requestWG.Done()
+}
+
+// markClosing transitions the session to the closing state. It reports whether
+// this call performed the transition (false if it was already closing).
+func (i *sessionInfo) markClosing() bool {
+	i.closeMu.Lock()
+	defer i.closeMu.Unlock()
+	if i.closing {
+		return false
+	}
+	i.closing = true
+	return true
+}
+
+// waitRequests blocks until every accounted POST carrier has returned.
+func (i *sessionInfo) waitRequests() {
+	i.requestWG.Wait()
+}
+
+// isClosing reports whether the session has entered its closing state.
+func (i *sessionInfo) isClosing() bool {
+	i.closeMu.Lock()
+	defer i.closeMu.Unlock()
+	return i.closing
 }
 
 // StreamableHTTPRequestSummary contains redacted metadata about a single
@@ -681,8 +735,42 @@ func (h *StreamableHTTPHandler) serveStatefulDELETE(w http.ResponseWriter, req *
 		return
 	}
 
-	sessInfo.session.Close()
+	// Enter the closing state before tearing anything down. From this point on
+	// new POSTs are rejected with a distinguishable status (see
+	// writeSessionClosing), while requests that were already sent and
+	// dispatched keep running.
+	sessInfo.markClosing()
+
+	// Close performs the graceful drain at the JSON-RPC layer: it stops
+	// accepting new RPCs and waits for every in-flight handler to finish and
+	// settle its result. Only after that drain (and the unwind of the HTTP
+	// carriers that delivered those calls) do we answer 204. This ordering
+	// means a client that retries a call after a lost close can distinguish
+	// "never dispatched" (the closing rejection) from "dispatched and settled"
+	// (the responses were written before the session went away).
+	if err := sessInfo.session.Close(); err != nil {
+		h.opts.Logger.Debug("session close during DELETE returned error", "session_id", sessionID, "error", err)
+	}
+	sessInfo.waitRequests()
+
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// writeSessionClosing answers a request that arrived after its session entered
+// the closing state. The 409 status plus the [ErrSessionClosing] JSON-RPC error
+// make the rejection distinguishable from an ambiguous lost response: the
+// request was not dispatched to any handler, so a caller may safely resend it
+// (typically against a newly established session).
+func writeSessionClosing(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusConflict)
+	resp := &jsonrpc.Response{
+		Error: &jsonrpc.Error{Code: jsonrpc.CodeInvalidRequest, Message: ErrSessionClosing.Error()},
+	}
+	if data, err := jsonrpc.EncodeMessage(resp); err == nil {
+		_, _ = w.Write(data)
+	}
 }
 
 // serveStatefulPOST handles POST requests for stateful servers.
@@ -712,6 +800,11 @@ func (h *StreamableHTTPHandler) serveStatefulPOST(w http.ResponseWriter, req *ht
 		if !h.validateProtocolVersion(w, protocolVersionFromContext(req.Context()), sessInfo.session.server, jsonrpc.ID{}) {
 			return
 		}
+		if !sessInfo.beginRequest() {
+			writeSessionClosing(w)
+			return
+		}
+		defer sessInfo.endRequest()
 		sessInfo.startPOST()
 		defer sessInfo.endPOST()
 		sessInfo.transport.ServeHTTP(w, req)
@@ -805,6 +898,11 @@ func (h *StreamableHTTPHandler) serveStatefulPOST(w http.ResponseWriter, req *ht
 		}
 	}()
 
+	if !sessInfo.beginRequest() {
+		writeSessionClosing(w)
+		return
+	}
+	defer sessInfo.endRequest()
 	sessInfo.startPOST()
 	defer sessInfo.endPOST()
 	sessInfo.transport.ServeHTTP(w, req)
@@ -2356,6 +2454,10 @@ type streamableClientConn struct {
 	closeOnce sync.Once
 	closeErr  error
 	done      chan struct{} // signal graceful termination
+	// closing is set as soon as Close starts. New calls rejected at the
+	// transport layer are classified as not delivered; calls already written
+	// continue to be served by their stream goroutines.
+	closing atomic.Bool
 
 	// Logical reads are distributed across multiple http requests. Whenever any
 	// of them fails to process their response, we must break the connection, by
@@ -2541,6 +2643,17 @@ func (c *streamableClientConn) Write(ctx context.Context, msg jsonrpc.Message) e
 	if err := c.failure(); err != nil {
 		return err
 	}
+	// Once Close has started, reject new calls at the transport boundary with
+	// a confirmed not-delivered classification. The jsonrpc2 layer normally
+	// gates this first via its own closing state; this also covers direct
+	// transport use and races with the closer. Notifications and responses
+	// (including cancellation notifications for in-flight calls) still go
+	// through.
+	if c.closing.Load() {
+		if req, ok := msg.(*jsonrpc.Request); ok && req.IsCall() {
+			return fmt.Errorf("%s: %w: %w: connection is closing", fmt.Sprintf("sending %q", req.Method), ErrRequestNotDelivered, jsonrpc2.ErrRejected)
+		}
+	}
 
 	var requestSummary string
 	var requestMethod string
@@ -2566,7 +2679,7 @@ func (c *streamableClientConn) Write(ctx context.Context, msg jsonrpc.Message) e
 	doRequest := func() (*http.Request, *http.Response, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.url, bytes.NewReader(data))
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, fmt.Errorf("%s: %w: %w", requestSummary, ErrRequestNotDelivered, err)
 		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Accept", "application/json, text/event-stream")
@@ -2575,14 +2688,21 @@ func (c *streamableClientConn) Write(ctx context.Context, msg jsonrpc.Message) e
 			// Failure to set headers means that the request was not sent.
 			// Wrap with ErrRejected so the jsonrpc2 connection doesn't set writeErr
 			// and permanently break the connection.
-			return nil, nil, fmt.Errorf("%s: %w: %w", requestSummary, jsonrpc2.ErrRejected, err)
+			return nil, nil, fmt.Errorf("%s: %w: %w: %w", requestSummary, ErrRequestNotDelivered, jsonrpc2.ErrRejected, err)
 		}
 		// Keep this after the setMCPHeaders call to ensure that the
 		// protocol version header is set.
 		setStandardHeaders(ctx, req.Header, msg)
 		resp, err := c.client.Do(req)
 		if err != nil {
-			// Any error from client.Do means the request didn't reach the server.
+			// A transport error from client.Do does not prove the request was
+			// never processed: the request may have reached the server and been
+			// dispatched while the client was waiting for response headers (for
+			// example when the caller's context is cancelled mid-flight). Leave
+			// the delivery classification conservative (delivered/unknown) so a
+			// retry cannot duplicate a write. Only failures before Do (request
+			// construction and header setup) and explicit pre-dispatch
+			// rejections carry ErrRequestNotDelivered.
 			// Wrap with ErrRejected so the jsonrpc2 connection doesn't set writeErr
 			// and permanently break the connection.
 			err = fmt.Errorf("%s: %w: %w", requestSummary, jsonrpc2.ErrRejected, err)
@@ -2865,6 +2985,14 @@ func (c *streamableClientConn) checkResponse(ctx context.Context, requestSummary
 	if isTransientHTTPStatus(resp.StatusCode) {
 		return fmt.Errorf("%w: %s: %v", jsonrpc2.ErrRejected, requestSummary, http.StatusText(resp.StatusCode))
 	}
+	// A 409 from a stateful session means the handler entered its closing
+	// state (DELETE in progress or server-initiated teardown) and rejected
+	// this POST before dispatching it. The call is known not to have been
+	// processed, so classify it as not delivered: a retry is safe (against a
+	// new session, since this one is closing).
+	if resp.StatusCode == http.StatusConflict {
+		return fmt.Errorf("%s: %w: %w: %w", requestSummary, ErrSessionClosing, ErrRequestNotDelivered, jsonrpc2.ErrRejected)
+	}
 	// Always try to decode the body and surface the underlying JSON-RPC error,
 	// wrapping it with ErrRejected to prevent the connection from closing.
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -2880,8 +3008,9 @@ func (c *streamableClientConn) checkResponse(ctx context.Context, requestSummary
 	// Only a stateful connection with a known session ID can experience ErrSessionMissing.
 	if sessionID := c.SessionID(); resp.StatusCode == http.StatusNotFound && sessionID != "" {
 		// Return an ErrSessionMissing to avoid sending a redundant DELETE when the
-		// session is already gone.
-		return fmt.Errorf("%s: failed to connect (session ID: %v): %w", requestSummary, sessionID, ErrSessionMissing)
+		// session is already gone. The POST was rejected by the session lookup
+		// before dispatch, so the call is known not to have been processed.
+		return fmt.Errorf("%s: failed to connect (session ID: %v): %w: %w", requestSummary, sessionID, ErrSessionMissing, ErrRequestNotDelivered)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("%s: %v", requestSummary, http.StatusText(resp.StatusCode))
@@ -3045,6 +3174,11 @@ func (c *streamableClientConn) connectSSE(ctx context.Context, lastEventID strin
 // Close implements the [Connection] interface.
 func (c *streamableClientConn) Close() error {
 	c.closeOnce.Do(func() {
+		// Publish the closing state before any teardown so concurrent calls
+		// are rejected as not delivered. The DELETE below is the session
+		// termination signal; the jsonrpc2 layer has already drained the
+		// calls it still tracks before invoking this closer.
+		c.closing.Store(true)
 		if errors.Is(c.failure(), ErrSessionMissing) {
 			// If the session is missing, no need to delete it.
 		} else if c.SessionID() == "" {
