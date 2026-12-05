@@ -60,12 +60,17 @@ var allTestItems = []*testItem{
 	{"kilo", "val-K"},
 }
 
-// getCursor encodes a string input into a URL-safe base64 cursor,
-// fatally logging any encoding errors.
+// testCursorGeneration is the generation of a featureSet after the single
+// newFeatureSet+add setup used by the paginate table cases below: a fresh set
+// starts at generation zero and the one add call advances it to one.
+const testCursorGeneration uint64 = 1
+
+// getCursor encodes a string input into a URL-safe base64 cursor carrying
+// testCursorGeneration, fatally logging any encoding errors.
 func getCursor(input string) string {
-	cursor, err := encodeCursor(input)
+	cursor, err := encodeCursor(input, testCursorGeneration)
 	if err != nil {
-		log.Fatalf("encodeCursor(%s) error = %v", input, err)
+		log.Fatalf("encodeCursor(%s, %d) error = %v", input, testCursorGeneration, err)
 	}
 	return cursor
 }

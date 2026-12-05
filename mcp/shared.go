@@ -425,11 +425,25 @@ const (
 	// CodeUnsupportedProtocolVersion is the JSON-RPC error code defined by
 	// SEP-2575 for UnsupportedProtocolVersionError.
 	CodeUnsupportedProtocolVersion = -32022
+	// CodeCursorGenerationStale indicates that a pagination cursor carries a
+	// generation that is no longer current: the collection changed (an item
+	// was added, removed, or renamed) after the cursor was issued. The client
+	// recognizes this code and restarts pagination from the first page instead
+	// of treating the cursor as an invalid parameter.
+	CodeCursorGenerationStale = -32023
 	// CodeURLElicitationRequired indicates that the server requires URL elicitation
 	// before processing the request. A client decodes the elicitations from the error
 	// data with [ParseURLElicitationRequiredError].
 	CodeURLElicitationRequired = -32042
 )
+
+// IsStaleCursorError reports whether err is a JSON-RPC error carrying
+// [CodeCursorGenerationStale], i.e. a pagination cursor was issued for an
+// older generation of the collection.
+func IsStaleCursorError(err error) bool {
+	var wireErr *jsonrpc.Error
+	return errors.As(err, &wireErr) && wireErr.Code == CodeCursorGenerationStale
+}
 
 // CodeResourceNotFound indicates that a requested resource could not be found.
 //

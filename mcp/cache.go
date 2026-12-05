@@ -14,7 +14,11 @@ import (
 // described in SEP-2549. Each entry is keyed by cursor (for paginated list
 // methods) or URI (for resources/read).
 type methodCache[R CacheableResult] struct {
-	mu           sync.Mutex
+	mu sync.Mutex
+	// generation is the coherence epoch of the cached snapshot. It advances on
+	// list-change invalidation; a response that recorded an older generation
+	// at request time is rejected by putIfGeneration.
+	generation   uint64
 	cachedValues map[string]*cacheEntry[R]
 }
 
@@ -36,11 +40,52 @@ func (mc *methodCache[R]) get(key string) (R, bool) {
 		return zero, false
 	}
 	if entry.result.GetTTLMs() <= 0 || !entry.isValid() {
-		delete(mc.cachedValues, key)
+		// The result is no longer servable as a cache hit, but the entry is
+		// retained as a definition record: lookupTool reads tool definitions
+		// from expired pages. Only an explicit generation advance (a
+		// list-change notification or refresh) discards the records.
 		var zero R
 		return zero, false
 	}
 	return entry.result, true
+}
+
+// Generation returns the cache's current coherence generation.
+func (mc *methodCache[R]) Generation() uint64 {
+	mc.mu.Lock()
+	defer mc.mu.Unlock()
+	return mc.generation
+}
+
+// InvalidateAndAdvance clears every entry and advances the generation. It is
+// used when the server reports a list change (or a refresh rebuilds the
+// listing): a page request already in flight that recorded the previous
+// generation is then refused by putIfGeneration when its response arrives.
+func (mc *methodCache[R]) InvalidateAndAdvance() uint64 {
+	mc.mu.Lock()
+	defer mc.mu.Unlock()
+	clear(mc.cachedValues)
+	mc.generation++
+	return mc.generation
+}
+
+// putIfGeneration stores result under key only while the cache generation is
+// still gen, the value captured when the request was sent. It reports whether
+// the entry was stored.
+func (mc *methodCache[R]) putIfGeneration(key string, result R, gen uint64) bool {
+	mc.mu.Lock()
+	defer mc.mu.Unlock()
+	if mc.generation != gen {
+		return false
+	}
+	if mc.cachedValues == nil {
+		mc.cachedValues = make(map[string]*cacheEntry[R])
+	}
+	mc.cachedValues[key] = &cacheEntry[R]{
+		result:     result,
+		receivedAt: time.Now(),
+	}
+	return true
 }
 
 // put stores result under key whatever its TTL, because lookupTool reads

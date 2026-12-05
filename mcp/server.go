@@ -2520,14 +2520,15 @@ func (ss *ServerSession) startKeepalive(interval time.Duration) {
 // pageToken is the internal structure for the opaque pagination cursor.
 // It will be Gob-encoded and then Base64-encoded for use as a string token.
 type pageToken struct {
-	LastUID string // The unique ID of the last resource seen.
+	LastUID    string // The unique ID of the last resource seen.
+	Generation uint64 // The featureSet generation the page was minted from.
 }
 
-// encodeCursor encodes a unique identifier (UID) into a opaque pagination cursor
-// by serializing a pageToken struct.
-func encodeCursor(uid string) (string, error) {
+// encodeCursor encodes a unique identifier (UID) and the collection generation
+// into an opaque pagination cursor by serializing a pageToken struct.
+func encodeCursor(uid string, generation uint64) (string, error) {
 	var buf bytes.Buffer
-	token := pageToken{LastUID: uid}
+	token := pageToken{LastUID: uid, Generation: generation}
 	encoder := gob.NewEncoder(&buf)
 	if err := encoder.Encode(token); err != nil {
 		return "", fmt.Errorf("failed to encode page token: %w", err)
@@ -2566,6 +2567,17 @@ func paginateList[P listParams, R listResult[T], T any](fs *featureSet[T], pageS
 			var zero R
 			return zero, jsonrpc2.ErrInvalidParams
 		}
+		// A cursor from an older generation resumes at a name that may have
+		// been renamed across the cursor boundary, which would skip or
+		// duplicate items. Report a distinct, client-recognizable error so the
+		// client can restart from the first page rather than retrying params.
+		if pageToken.Generation != fs.generation {
+			var zero R
+			return zero, &jsonrpc2.WireError{
+				Code:    CodeCursorGenerationStale,
+				Message: "pagination cursor is stale: the collection changed after the cursor was issued; restart listing from the first page",
+			}
+		}
 		seq = fs.above(pageToken.LastUID)
 	}
 	var count int
@@ -2584,7 +2596,7 @@ func paginateList[P listParams, R listResult[T], T any](fs *featureSet[T], pageS
 	if count < pageSize+1 {
 		return res, nil
 	}
-	nextCursor, err := encodeCursor(fs.uniqueID(features[len(features)-1]))
+	nextCursor, err := encodeCursor(fs.uniqueID(features[len(features)-1]), fs.generation)
 	if err != nil {
 		var zero R
 		return zero, err

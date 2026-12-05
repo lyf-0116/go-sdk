@@ -24,6 +24,11 @@ type featureSet[T any] struct {
 	uniqueID   func(T) string
 	features   map[string]T
 	sortedKeys []string // lazily computed; nil after add or remove
+	// generation is the revision of the set. It starts at zero and advances
+	// once per add call and per successful remove, so a pagination cursor can
+	// carry the revision it was minted from and reject resumes after a rename
+	// or any other add/remove that crossed the cursor position.
+	generation uint64
 }
 
 // newFeatureSet creates a new featureSet for features of type T.
@@ -42,6 +47,7 @@ func (s *featureSet[T]) add(fs ...T) {
 		s.features[s.uniqueID(f)] = f
 	}
 	s.sortedKeys = nil
+	s.generation++
 }
 
 // remove removes all features with the given uids from the set if present,
@@ -57,6 +63,7 @@ func (s *featureSet[T]) remove(uids ...string) bool {
 	}
 	if changed {
 		s.sortedKeys = nil
+		s.generation++
 	}
 	return changed
 }
@@ -70,6 +77,9 @@ func (s *featureSet[T]) get(uid string) (T, bool) {
 
 // len returns the number of features in the set.
 func (s *featureSet[T]) len() int { return len(s.features) }
+
+// Generation returns the current revision of the set.
+func (s *featureSet[T]) Generation() uint64 { return s.generation }
 
 // all returns an iterator over of all the features in the set
 // sorted by unique ID.

@@ -628,14 +628,19 @@ func (cs *ClientSession) Wait() error {
 func (cs *ClientSession) lookupTool(name string) *Tool {
 	cs.toolsCache.mu.Lock()
 	defer cs.toolsCache.mu.Unlock()
+	var best *Tool
+	var bestReceivedAt time.Time
 	for _, entry := range cs.toolsCache.cachedValues {
 		for _, t := range entry.result.Tools {
 			if t.Name == name {
-				return t
+				if best == nil || entry.receivedAt.After(bestReceivedAt) {
+					best = t
+					bestReceivedAt = entry.receivedAt
+				}
 			}
 		}
 	}
-	return nil
+	return best
 }
 
 // startKeepalive starts the keepalive mechanism for this client session.
@@ -1244,19 +1249,31 @@ func (cs *ClientSession) GetPrompt(ctx context.Context, params *GetPromptParams)
 
 // ListTools lists tools that are currently available on the server.
 func (cs *ClientSession) ListTools(ctx context.Context, params *ListToolsParams) (*ListToolsResult, error) {
+	gen := uint64(0)
 	if cs.usesNewProtocol() {
 		if result, ok := cachedListResult(&cs.toolsCache, params); ok {
 			return result, nil
 		}
 		params = injectRequestMeta(cs, params)
+		// Record the cache epoch before the round trip. A list-changed
+		// notification (or a stale-cursor restart) that advances the epoch
+		// while this page is in flight makes the response stale: it is not
+		// written.
+		gen = cs.toolsCache.Generation()
 	}
 	result, err := handleSend[*ListToolsResult](ctx, methodListTools, newClientRequest(cs, orZero[Params](params)))
 	if err != nil {
+		if cs.usesNewProtocol() && IsStaleCursorError(err) {
+			// The cursor belongs to an older server collection generation;
+			// every cached page from that epoch is suspect. Drop them and let
+			// the pagination loop restart from the first page.
+			cs.toolsCache.InvalidateAndAdvance()
+		}
 		return nil, err
 	}
 	result.Tools = filterValidTools(cs.client.opts.Logger, result.Tools)
 	if cs.usesNewProtocol() {
-		cs.toolsCache.put(params.Cursor, result)
+		cs.toolsCache.putIfGeneration(params.Cursor, result, gen)
 	}
 	return result, nil
 }
@@ -1304,7 +1321,7 @@ func (cs *ClientSession) CallTool(ctx context.Context, params *CallToolParams) (
 // refreshTool clears the tools cache and re-lists tools until it finds the
 // named tool. It returns nil if the tool is not found or listing fails.
 func (cs *ClientSession) refreshTool(ctx context.Context, name string) *Tool {
-	cs.toolsCache.invalidate()
+	cs.toolsCache.InvalidateAndAdvance()
 	for t, err := range cs.Tools(ctx, nil) {
 		if err != nil {
 			return nil
@@ -1573,7 +1590,10 @@ func (c *Client) callSubscriptionsAckHandler(context.Context, *ClientRequest[*Su
 
 func (c *Client) callToolChangedHandler(ctx context.Context, req *ToolListChangedRequest) (Result, error) {
 	if cs, ok := req.GetSession().(*ClientSession); ok {
-		cs.toolsCache.invalidate()
+		// Advance the cache generation together with the clear. Pages already
+		// in flight recorded the previous generation and are refused on
+		// arrival, so a late response cannot repopulate the stale manifest.
+		cs.toolsCache.InvalidateAndAdvance()
 	}
 	if h := c.opts.ToolListChangedHandler; h != nil {
 		h(ctx, req)
@@ -1699,6 +1719,13 @@ func paginate[P listParams, R listResult[T], T any](ctx context.Context, params 
 		for {
 			res, err := listFunc(ctx, params)
 			if err != nil {
+				if IsStaleCursorError(err) {
+					// The cursor was minted for an older collection generation
+					// (an add/remove/rename crossed it). Restart at the first
+					// page to rebuild a consistent listing.
+					*params.cursorPtr() = ""
+					continue
+				}
 				yield(nil, err)
 				return
 			}
